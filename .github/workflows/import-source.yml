@@ -1,0 +1,47 @@
+name: Import TrustCircle source archive
+
+on:
+  push:
+    paths:
+      - "trustcircle-source.zip.b64"
+
+permissions:
+  contents: write
+
+jobs:
+  import-source:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Extract project source
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -f trustcircle-source.zip.b64 ]]; then
+            echo "Source archive has already been imported."
+            exit 0
+          fi
+          base64 --decode trustcircle-source.zip.b64 > /tmp/trustcircle-source.zip
+          unzip -t /tmp/trustcircle-source.zip
+          unzip -oq /tmp/trustcircle-source.zip -d .
+          rm trustcircle-source.zip.b64
+          rm /tmp/trustcircle-source.zip
+
+      - name: Commit extracted source
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No project files to commit."
+            exit 0
+          fi
+          git commit -m "Add TrustCircle project source"
+          git push origin main

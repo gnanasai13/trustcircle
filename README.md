@@ -32,19 +32,19 @@ The project is designed as a backend-focused portfolio application around asynch
 | Report intake | Authenticated submission of message and URL reports, with report history |
 | Privacy-aware preprocessing | Redacts common PII, normalizes URLs, and creates keyed HMAC digests for phone, email, and UPI identifiers |
 | Explainable detection | Deterministic checks for urgency, sensitive-information requests, impersonation signals, suspicious URL patterns, and duplicate reports |
-| Campaign candidate discovery | Connects reports through exact fingerprints, shared indicators, token similarity, and optional semantic similarity |
+| Campaign candidate discovery | Connects reports through exact fingerprints, shared indicators, token similarity, and AI-generated semantic embeddings |
 | Threat intelligence | Configurable mock provider or URLhaus domain lookups, with cached results and partial-failure handling |
 | Search | Elasticsearch indexing and filtered search over sanitized report data |
 | Community feedback | Per-account campaign corroboration and false-positive feedback |
 | Moderation | Review candidate relationships, review feedback, and correct report assessments with an audit record |
-| Optional AI | Structured message classification and embeddings; both are disabled by default |
+| AI-powered analysis | OpenAI-based message classification and semantic embeddings enrich report analysis and help connect semantically related reports |
 
 ### A typical investigation
 
 1. A signed-in user submits a suspicious message or URL.
 2. TrustCircle redacts common sensitive values, normalizes the content, and extracts indicators.
 3. The API commits the sanitized report and an outbox event in the same database transaction.
-4. Background workers run deterministic checks, query the configured threat-intelligence provider, and optionally call AI services.
+4. Background workers run deterministic checks, query the configured threat-intelligence provider, classify the sanitized message with OpenAI, and generate semantic embeddings for campaign correlation when the corresponding providers are configured.
 5. The correlation engine finds candidate relationships with earlier reports and records the evidence behind each link.
 6. A second outbox event schedules Elasticsearch indexing. The user can review the report and any candidate campaigns in the web interface.
 
@@ -71,8 +71,8 @@ flowchart TB
 
     WORKER --> RULES[Deterministic analysis]
     WORKER --> INTEL[Threat intelligence]
-    WORKER --> AI[Optional AI classification]
-    WORKER --> EMBED[Optional embeddings]
+    WORKER --> AI[OpenAI message classification]
+    WORKER --> EMBED[Semantic embeddings]
     RULES --> CORR[Campaign correlation]
     INTEL --> CORR
     AI --> CORR
@@ -96,9 +96,9 @@ flowchart TB
 | PostgreSQL | Authoritative storage for users, sanitized reports, indicators, campaign relationships, evidence, analysis status, and outbox events |
 | Redis + Celery | Broker and background processing for report investigation, outbox dispatch, and search indexing |
 | Elasticsearch | Search index for sanitized report content and associated findings |
-| pgvector | Optional storage and nearest-neighbor search for message embeddings in PostgreSQL |
+| pgvector | Stores message embeddings in PostgreSQL and supports cosine-similarity search for related reports |
 | Next.js | Sign-in, report submission/history, campaign candidate details, and community corroboration |
-| OpenAI API | Optional structured classification and embedding generation; not required for deterministic analysis |
+| OpenAI API | Powers structured scam-message classification and semantic embeddings used by the investigation and campaign-correlation pipeline |
 
 ## Backend engineering highlights
 
@@ -128,7 +128,7 @@ The correlation engine creates **provisional campaign candidates**, not definiti
 - Exact normalized report fingerprints.
 - Shared domains and keyed phone, email, or UPI indicators.
 - Token Jaccard similarity over sanitized message text (the current threshold is 0.68, with a minimum shared-token requirement).
-- Optional embedding similarity when semantic embeddings are enabled.
+- Semantic similarity calculated from OpenAI-generated message embeddings.
 
 Each relationship stores its evidence, similarity details, shared indicator types, score, and algorithm version. The score is a heuristic for organizing candidate links, **not a probability that a report is fraudulent**.
 
@@ -144,19 +144,19 @@ Sanitized reports are indexed asynchronously in Elasticsearch. Search supports q
 - Campaign decisions, feedback reviews, and manual assessment corrections are recorded in a moderation-action audit table.
 - Community corroboration is limited to one entry per account per campaign and is displayed as unverified community context. It does not change the campaign score or assessment.
 
-## AI: optional supporting intelligence
+## AI-powered analysis and semantic correlation
 
-AI is deliberately **not the source of truth** for an investigation.
+AI was used in two parts of the investigation pipeline: structured scam-message classification and semantic message embeddings. These capabilities enrich the evidence available to the correlation engine; deterministic rules remain the basis of the report assessment.
 
 ### Structured message classification
 
-When enabled, the OpenAI Responses API classifies redacted message text into a predefined category and tactic schema. The response is validated with Pydantic. Evidence quotes must match the submitted sanitized text; unverifiable evidence causes the result to be recorded as invalid. Provider or model failures are stored as unavailable analysis and do not fail the deterministic investigation. API response storage is disabled for the request.
+The OpenAI Responses API classifies redacted message text into a predefined category and tactic schema. The response is validated with Pydantic. Evidence quotes must match the submitted sanitized text; unverifiable evidence causes the result to be recorded as invalid. Provider or model failures are stored as unavailable analysis and do not fail the deterministic investigation. API response storage is disabled for the request.
 
 ### Semantic message embeddings
 
-When enabled, the embedding worker generates 1,536-dimensional vectors from sanitized message text. PostgreSQL stores them through pgvector and uses cosine distance to find candidate neighbors. SQLite uses a bounded recent set for local development. Model and normalization versions are stored with the embedding metadata.
+The embedding worker uses OpenAI to generate 1,536-dimensional vectors from sanitized message text. PostgreSQL stores them through pgvector and uses cosine distance to find candidate neighbors. SQLite uses a bounded recent set for local development. Model and normalization versions are stored with the embedding metadata.
 
-Both AI features are disabled by default. AI classifications provide context only and do not change the deterministic report assessment.
+The AI outputs provide supporting context and similarity signals; they do not independently determine whether a report is fraudulent. The deterministic assessment remains explainable and separate from the model-generated classification.
 
 ## Data model
 
@@ -306,7 +306,7 @@ Content-Type: application/json
 
 The endpoint returns 202 Accepted with a report in processing state. Poll GET /api/v1/reports/{report_id} to retrieve the completed investigation.
 
-## Optional integrations
+## External integrations and AI configuration
 
 ### URLhaus threat intelligence
 
@@ -319,7 +319,7 @@ URLHAUS_AUTH_KEY=your_urlhaus_auth_key
 
 Provider results include their source and check time. A not_listed response means the domain was not found in that provider's lookup; it does **not** mean the domain is safe. URLhaus focuses on malware-distribution URLs and is not a universal fraud reputation service.
 
-### AI classification
+### OpenAI message classification
 
 ~~~dotenv
 AI_PROVIDER=openai
@@ -327,7 +327,7 @@ OPENAI_API_KEY=your_openai_api_key
 OPENAI_MODEL=gpt-4o-mini
 ~~~
 
-### Semantic embeddings
+### OpenAI semantic embeddings
 
 ~~~dotenv
 EMBEDDING_PROVIDER=openai
@@ -336,7 +336,7 @@ OPENAI_EMBEDDING_MODEL=text-embedding-3-small
 EMBEDDING_SIMILARITY_THRESHOLD=0.82
 ~~~
 
-AI and embedding integrations are optional and incur external API usage when enabled. Only sanitized message text is sent to these integrations.
+TrustCircle uses the configured OpenAI API for message classification and embedding generation. Only sanitized message text is sent to the provider. Configure the API key and provider settings before running the worker with model-backed analysis; these calls incur external API usage.
 
 ## Configuration reference
 
@@ -383,9 +383,9 @@ trustcircle/
 ├── app/
 │   ├── api/                 # FastAPI routes and dependencies
 │   ├── core/                # Settings and application configuration
-│   ├── ai_classifier.py     # Optional structured AI classification
+│   ├── ai_classifier.py     # OpenAI structured message classification
 │   ├── correlation.py       # Indicator, token, and embedding correlation
-│   ├── embeddings.py        # Optional semantic embeddings
+│   ├── embeddings.py        # OpenAI message embeddings
 │   ├── investigation.py     # Redaction, extraction, deterministic rules
 │   ├── models.py            # SQLAlchemy data model
 │   ├── search_index.py      # Elasticsearch indexing and search

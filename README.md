@@ -1,108 +1,410 @@
 # TrustCircle
 
-TrustCircle is a community-powered scam intelligence platform. The implementation provides authenticated report intake and an evidence-backed, deterministic investigation flow.
+<p align="center">
+  <strong>Community-powered scam intelligence</strong><br/>
+  Investigate suspicious messages, connect related reports, and make emerging scam patterns easier to understand.
+</p>
 
-## Current scope
+<p align="center">
+  <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white" alt="Python 3.11+"/></a>
+  <a href="https://fastapi.tiangolo.com/"><img src="https://img.shields.io/badge/FastAPI-API-009688?logo=fastapi&logoColor=white" alt="FastAPI"/></a>
+  <a href="https://www.postgresql.org/"><img src="https://img.shields.io/badge/PostgreSQL-Primary%20DB-4169E1?logo=postgresql&logoColor=white" alt="PostgreSQL"/></a>
+  <a href="https://redis.io/"><img src="https://img.shields.io/badge/Redis-Queue%20%26%20Cache-DC382D?logo=redis&logoColor=white" alt="Redis"/></a>
+  <a href="https://docs.celeryq.dev/"><img src="https://img.shields.io/badge/Celery-Workers-37814A?logo=celery&logoColor=white" alt="Celery"/></a>
+  <a href="https://www.elastic.co/elasticsearch"><img src="https://img.shields.io/badge/Elasticsearch-Search-005571?logo=elasticsearch&logoColor=white" alt="Elasticsearch"/></a>
+  <a href="https://nextjs.org/"><img src="https://img.shields.io/badge/Next.js-Web%20UI-000000?logo=nextdotjs&logoColor=white" alt="Next.js"/></a>
+</p>
 
-- Register and authenticate users with bearer JWTs.
-- Submit text or URL reports and retrieve personal report history.
-- Redact common PII before report text is stored.
-- Extract URLs, domains, email addresses, phone numbers, and UPI IDs.
-- Store phone, email, and UPI indicators as keyed HMAC digests.
-- Run explainable urgency, credential/payment request, suspicious URL, and duplicate checks.
-- Link reports into provisional campaign candidates using exact fingerprints, shared indicators, and token similarity.
-- Keep PostgreSQL as the source of truth; SQLite can be used for a quick local run.
-- Process investigations and search indexing through a transactional outbox and Celery workers, with idempotency and retry handling.
-- Search sanitized report text, findings, domains, status, and dates through Elasticsearch while PostgreSQL remains authoritative.
-- Check extracted domains through a configurable mock or URLhaus threat intelligence provider, with caching and partial-result handling.
-- Optionally classify redacted messages using structured AI output; deterministic findings remain the assessment basis.
-- Optionally generate semantic message embeddings and use pgvector cosine search for campaign candidates.
+---
 
-Reports are assessed as `insufficient_evidence` or `suspicious`; the system does not declare that a communication is definitively fraudulent. Original unredacted report text is not retained in this first version.
+## The problem
 
-## Run locally
+Scam messages rarely arrive in exactly the same form. One person may receive a fake bank KYC alert, another a payment-demand message, and someone else a suspicious job offer. Looked at individually, these reports can appear unrelated. Shared domains, identifiers, and message patterns can reveal that they may be connected.
 
-1. Create a virtual environment and install the project:
+**TrustCircle explores that problem by moving beyond one-message-at-a-time detection.** It accepts suspicious communications, extracts privacy-preserving indicators, evaluates evidence, and links related reports into provisional campaign candidates for review.
 
-   ```powershell
-   py -3.12 -m venv .venv
-   .\.venv\Scripts\Activate.ps1
-   pip install -e .
-   Copy-Item .env.example .env
-   ```
+The project is designed as a backend-focused portfolio application around asynchronous workflows, data correlation, search, privacy, and failure handling.
 
-2. Set `JWT_SECRET` and `INDICATOR_HMAC_KEY` in `.env` to different random secrets. For the full local stack, start PostgreSQL, Redis, and Elasticsearch with `docker compose up -d db redis elasticsearch`. SQLite can replace PostgreSQL for a quick local run by setting `DATABASE_URL=sqlite:///./trustcircle.db`; Redis and Elasticsearch are still needed for asynchronous processing and search. Threat intelligence defaults to the local mock provider.
+## What it does
 
-   To enable URLhaus, set `THREAT_INTEL_PROVIDER=urlhaus` and `URLHAUS_AUTH_KEY` in `.env`. The community API requires an Auth-Key; its host lookup covers malware distribution intelligence, so a no-match does not mean a domain is safe. See the [URLhaus API documentation](https://urlhaus-api.abuse.ch/) for account and API details.
+| Capability | Implementation |
+|---|---|
+| Report intake | Authenticated submission of message and URL reports, with report history |
+| Privacy-aware preprocessing | Redacts common PII, normalizes URLs, and creates keyed HMAC digests for phone, email, and UPI identifiers |
+| Explainable detection | Deterministic checks for urgency, sensitive-information requests, impersonation signals, suspicious URL patterns, and duplicate reports |
+| Campaign candidate discovery | Connects reports through exact fingerprints, shared indicators, token similarity, and optional semantic similarity |
+| Threat intelligence | Configurable mock provider or URLhaus domain lookups, with cached results and partial-failure handling |
+| Search | Elasticsearch indexing and filtered search over sanitized report data |
+| Community feedback | Per-account campaign corroboration and false-positive feedback |
+| Moderation | Review candidate relationships, review feedback, and correct report assessments with an audit record |
+| Optional AI | Structured message classification and embeddings; both are disabled by default |
 
-3. Create the schema and start the API:
+### A typical investigation
 
-   ```powershell
-   alembic upgrade head
-   uvicorn app.main:app --reload
-   ```
+1. A signed-in user submits a suspicious message or URL.
+2. TrustCircle redacts common sensitive values, normalizes the content, and extracts indicators.
+3. The API commits the sanitized report and an outbox event in the same database transaction.
+4. Background workers run deterministic checks, query the configured threat-intelligence provider, and optionally call AI services.
+5. The correlation engine finds candidate relationships with earlier reports and records the evidence behind each link.
+6. A second outbox event schedules Elasticsearch indexing. The user can review the report and any candidate campaigns in the web interface.
 
-4. In another terminal, start the Celery worker and beat scheduler for local Windows development:
+## Architecture
 
-   ```powershell
-   celery -A app.celery_app:celery_app worker --pool=solo --beat --loglevel=info
-   ```
+TrustCircle uses a **modular FastAPI application with separate Celery worker processes**. It is not presented as a fleet of independently deployed microservices.
 
-The Elasticsearch service in Compose has security disabled for local development. For a secured remote cluster, set `ELASTICSEARCH_URL` and `ELASTICSEARCH_API_KEY` in `.env`.
+~~~mermaid
+flowchart TB
+    USER[User] --> WEB[Next.js frontend]
+    WEB --> API[FastAPI application]
 
-Interactive API documentation is at `http://127.0.0.1:8000/docs`.
+    API --> AUTH[JWT authentication]
+    API --> INTAKE[Report intake]
+    INTAKE --> PREP[PII redaction and indicator extraction]
+    PREP --> TX[(PostgreSQL transaction)]
+    TX --> REPORT[Sanitized report]
+    TX --> OUTBOX[(Transactional outbox)]
 
-## Next.js frontend
+    BEAT[Celery Beat] --> DISPATCH[Outbox dispatcher]
+    OUTBOX --> DISPATCH
+    DISPATCH --> REDIS[(Redis broker)]
+    REDIS --> WORKER[Celery workers]
 
-The Next.js App Router application lives in `web/` and uses Node.js 20.9 or newer. Start the API and its supporting services as above, then in a separate PowerShell terminal:
+    WORKER --> RULES[Deterministic analysis]
+    WORKER --> INTEL[Threat intelligence]
+    WORKER --> AI[Optional AI classification]
+    WORKER --> EMBED[Optional embeddings]
+    RULES --> CORR[Campaign correlation]
+    INTEL --> CORR
+    AI --> CORR
+    EMBED --> CORR
+    CORR --> DB[(PostgreSQL)]
+    CORR --> INDEX_EVENT[(Search-index outbox event)]
+    INDEX_EVENT --> DISPATCH
+    DISPATCH --> REDIS
+    REDIS --> INDEXER[Search indexing worker]
+    INDEXER --> ES[(Elasticsearch)]
 
-```powershell
+    API --> ES
+    API --> DB
+~~~
+
+### Main components
+
+| Component | Responsibility |
+|---|---|
+| FastAPI | Authentication, report APIs, campaign views, search, moderation, and admin operations |
+| PostgreSQL | Authoritative storage for users, sanitized reports, indicators, campaign relationships, evidence, analysis status, and outbox events |
+| Redis + Celery | Broker and background processing for report investigation, outbox dispatch, and search indexing |
+| Elasticsearch | Search index for sanitized report content and associated findings |
+| pgvector | Optional storage and nearest-neighbor search for message embeddings in PostgreSQL |
+| Next.js | Sign-in, report submission/history, campaign candidate details, and community corroboration |
+| OpenAI API | Optional structured classification and embedding generation; not required for deterministic analysis |
+
+## Backend engineering highlights
+
+### 1. Transactional outbox and asynchronous processing
+
+The report API does not run the full investigation inside the request. It stores the report and the report-investigation-requested event in the **same PostgreSQL transaction**. A scheduled dispatcher polls pending outbox events and publishes work to Celery.
+
+This addresses the database-and-queue dual-write problem: a report is not committed without its corresponding work request. Dispatch uses row locking with SKIP LOCKED so concurrent dispatcher instances can claim different events. Workers check report state before processing, and database failures use bounded retries with exponential backoff. Events that exhaust dispatch attempts can be inspected and requeued by an administrator.
+
+After investigation, a separate outbox event drives Elasticsearch indexing. Search-index failures are handled independently of the original report write.
+
+### 2. Privacy-aware indicator extraction
+
+Before persistence, submitted content is normalized and common sensitive patterns such as OTPs, account numbers, phone numbers, email addresses, and UPI IDs are redacted from the stored text.
+
+- Phone, email, and UPI values are represented in correlation data using keyed HMAC digests rather than plain hashes.
+- URLs are normalized to host-level indicators; query strings and fragments are discarded from the normalized URL.
+- A deterministic fingerprint is generated from normalized text and extracted indicators.
+- The original unredacted report text is not retained by this implementation.
+
+Redaction is pattern-based and should not be treated as a guarantee that every possible form of personal information will be detected.
+
+### 3. Evidence-backed campaign correlation
+
+The correlation engine creates **provisional campaign candidates**, not definitive scam verdicts. It looks for relationships using:
+
+- Exact normalized report fingerprints.
+- Shared domains and keyed phone, email, or UPI indicators.
+- Token Jaccard similarity over sanitized message text (the current threshold is 0.68, with a minimum shared-token requirement).
+- Optional embedding similarity when semantic embeddings are enabled.
+
+Each relationship stores its evidence, similarity details, shared indicator types, score, and algorithm version. The score is a heuristic for organizing candidate links, **not a probability that a report is fraudulent**.
+
+### 4. Search with PostgreSQL as the source of truth
+
+Sanitized reports are indexed asynchronously in Elasticsearch. Search supports query text and filters such as status and date range. Search results are then loaded and ownership-checked against PostgreSQL before being returned. If Elasticsearch is unavailable, the search endpoint responds with a service-unavailable error rather than silently pretending the search succeeded.
+
+### 5. Operational recovery and moderation
+
+- Idempotency keys let clients retry report submission without creating a second report for the same key and content.
+- Worker processing checks report state to avoid repeating completed investigations.
+- Failed outbox events can be inspected and requeued through admin endpoints.
+- Campaign decisions, feedback reviews, and manual assessment corrections are recorded in a moderation-action audit table.
+- Community corroboration is limited to one entry per account per campaign and is displayed as unverified community context. It does not change the campaign score or assessment.
+
+## AI: optional supporting intelligence
+
+AI is deliberately **not the source of truth** for an investigation.
+
+### Structured message classification
+
+When enabled, the OpenAI Responses API classifies redacted message text into a predefined category and tactic schema. The response is validated with Pydantic. Evidence quotes must match the submitted sanitized text; unverifiable evidence causes the result to be recorded as invalid. Provider or model failures are stored as unavailable analysis and do not fail the deterministic investigation. API response storage is disabled for the request.
+
+### Semantic message embeddings
+
+When enabled, the embedding worker generates 1,536-dimensional vectors from sanitized message text. PostgreSQL stores them through pgvector and uses cosine distance to find candidate neighbors. SQLite uses a bounded recent set for local development. Model and normalization versions are stored with the embedding metadata.
+
+Both AI features are disabled by default. AI classifications provide context only and do not change the deterministic report assessment.
+
+## Data model
+
+The primary entities are:
+
+- **User** — account and role.
+- **Report** — sanitized submitted content, status, assessment, fingerprint, and extracted indicators.
+- **Indicator / ReportIndicator** — normalized domains and keyed identifiers linked to reports.
+- **ReportToken** — tokens used for lexical similarity.
+- **Campaign / CampaignMember / CampaignRelationship** — provisional groups and evidence for report-to-report links.
+- **CampaignCorroboration / ReportFeedback** — community context and false-positive feedback.
+- **ThreatIntelMatch / AIAnalysis / MessageEmbedding** — versioned investigation enrichment results.
+- **OutboxEvent** — pending or failed asynchronous events.
+- **ModerationAction** — audit history for moderator decisions and corrections.
+
+PostgreSQL is the authoritative store. Elasticsearch is a derived search index; Redis is used for Celery messaging and related coordination, not as the system of record.
+
+## Getting started
+
+### Prerequisites
+
+- Python 3.11 or newer
+- Node.js 20.9 or newer
+- Docker Engine and Docker Compose
+- npm
+
+### 1. Configure the backend
+
+Create and activate a virtual environment, then install the project:
+
+**Windows PowerShell**
+~~~powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -e .
+Copy-Item .env.example .env
+~~~
+
+**macOS / Linux**
+~~~bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e .
+cp .env.example .env
+~~~
+
+Generate two different random values and set them as JWT_SECRET and INDICATOR_HMAC_KEY in .env:
+
+~~~bash
+python -c "import secrets; print(secrets.token_urlsafe(48))"
+~~~
+
+### 2. Start supporting services
+
+From the repository root:
+
+~~~bash
+docker compose up -d db redis elasticsearch
+~~~
+
+The Compose file starts PostgreSQL with pgvector, Redis, and Elasticsearch for local development. The API and frontend are started separately.
+
+Apply migrations and run the API:
+
+~~~bash
+alembic upgrade head
+uvicorn app.main:app --reload
+~~~
+
+In another terminal, start the Celery worker and its Beat scheduler:
+
+~~~bash
+celery -A app.celery_app:celery_app worker --pool=solo --beat --loglevel=info
+~~~
+
+The solo pool is useful for the documented Windows local-development command. For a multi-process deployment, run worker and Beat as separate processes with an appropriate worker pool.
+
+### 3. Start the frontend
+
+In a separate terminal:
+
+**Windows PowerShell**
+~~~powershell
 cd web
 npm install
 Copy-Item .env.local.example .env.local
 npm run dev
-```
+~~~
 
-Open `http://localhost:3000`. The frontend talks to `NEXT_PUBLIC_API_URL` (default `http://127.0.0.1:8000/api/v1`). If you host the frontend on another local origin, add it to the comma-separated `FRONTEND_ORIGINS` setting in the backend `.env`, then restart the API. The first frontend slice includes account creation/sign-in, report submission and history, campaign candidate detail, and community corroboration.
+**macOS / Linux**
+~~~bash
+cd web
+npm install
+cp .env.local.example .env.local
+npm run dev
+~~~
+
+### 4. Open the application
+
+| Service | Local URL |
+|---|---|
+| Next.js application | http://localhost:3000 |
+| FastAPI | http://127.0.0.1:8000 |
+| Interactive API docs | http://127.0.0.1:8000/docs |
+| Health check | http://127.0.0.1:8000/health |
+| Elasticsearch | http://localhost:9200 |
+
+The frontend uses NEXT_PUBLIC_API_URL, which defaults to http://127.0.0.1:8000/api/v1. If the frontend uses a different origin, add it to FRONTEND_ORIGINS in the backend environment.
 
 ## API overview
 
-- `POST /api/v1/auth/register` — create an account
-- `POST /api/v1/auth/login` — receive a bearer token
-- `GET /api/v1/auth/me` — inspect the authenticated account
-- `POST /api/v1/reports` — submit a message or URL for investigation
-- `GET /api/v1/reports` — list the authenticated user's reports
-- `GET /api/v1/reports/{report_id}` — retrieve a report and its findings
-- `GET /api/v1/search/reports?q=...` — search your indexed reports; optional `status`, `created_from`, and `created_to` filters
-- `GET /api/v1/campaigns` — list candidate campaigns containing one of your reports
-- `GET /api/v1/campaigns/{campaign_id}` — review sanitized reports and link evidence for a candidate
-- `POST /api/v1/campaigns/{campaign_id}/corroborations` — corroborate a candidate once per account
-- `POST /api/v1/reports/{report_id}/feedback` — flag your own report as a possible false positive
-- `GET /api/v1/moderation/campaigns` — moderator review queue
-- `POST /api/v1/moderation/campaigns/{campaign_id}/decision` — review whether reports are related (this is not a fraud verdict)
-- `GET /api/v1/moderation/feedback` — false positive review queue
-- `POST /api/v1/moderation/feedback/{feedback_id}/decision` — acknowledge or dismiss feedback
-- `POST /api/v1/moderation/reports/{report_id}/assessment` — correct an assessment with an audit record
-- `GET /api/v1/admin/outbox/dead-letters` — inspect events that exhausted dispatch attempts
-- `POST /api/v1/admin/outbox/{event_id}/requeue` — retry a dead-lettered event or failed report
-- `GET /health` — liveness check
+All application endpoints are under /api/v1, except the health check.
 
-Report submission accepts `report_type` (`message` or `url`), `source`, and `content`, and returns `202 Accepted` with status `processing`. PII redaction and safe indicator preparation happen before persistence; the report and outbox event are committed together. A beat dispatcher publishes events to Redis, and workers perform analysis, threat intelligence lookup, and campaign correlation. Send an `Idempotency-Key` header to make client retries return the original report. Worker processing is idempotent and database errors retry with exponential backoff. Provider timeouts, errors, and unconfigured credentials are stored as partial results and do not fail the report. Outbox dispatch failures are retained as dead letters for admin inspection and requeue.
+| Area | Method | Endpoint | Purpose |
+|---|---|---|---|
+| Auth | POST | /auth/register | Register a user |
+| Auth | POST | /auth/login | Obtain a bearer token |
+| Auth | GET | /auth/me | Get the current account |
+| Reports | POST | /reports | Submit a message or URL report |
+| Reports | GET | /reports | List the current user's reports |
+| Reports | GET | /reports/{report_id} | Get a report and its findings |
+| Search | GET | /search/reports?q=... | Search the current user's indexed reports |
+| Campaigns | GET | /campaigns | List candidate campaigns containing the user's reports |
+| Campaigns | GET | /campaigns/{campaign_id} | View sanitized campaign reports and link evidence |
+| Community | POST | /campaigns/{campaign_id}/corroborations | Add one corroboration per account |
+| Feedback | POST | /reports/{report_id}/feedback | Flag a report as a possible false positive |
+| Moderation | GET / POST | /moderation/campaigns... | Review candidate relationships |
+| Moderation | GET / POST | /moderation/feedback... | Review false-positive feedback |
+| Moderation | POST | /moderation/reports/{report_id}/assessment | Correct an assessment with an audit record |
+| Admin | GET / POST | /admin/outbox... | Inspect and requeue failed outbox events |
+| System | GET | /health | Liveness check |
 
-After analysis completes, a second outbox event indexes the sanitized report in Elasticsearch. Indexing failures retry independently and do not roll back the PostgreSQL report. Search results are hydrated and ownership-checked against PostgreSQL; search returns `503` while Elasticsearch is unavailable.
+### Example: submit a report
 
-Threat intelligence matches are shown with provider, status, timestamp, and cache state on the report response. `not_listed` is only a provider lookup result and is not evidence that a domain is safe; URLhaus primarily tracks malware distribution.
+~~~http
+POST /api/v1/reports
+Authorization: Bearer <access_token>
+Idempotency-Key: 7e0e9f2a-unique-request-key
+Content-Type: application/json
 
-Semantic embeddings are disabled by default. To enable them, set `EMBEDDING_PROVIDER=openai` and `OPENAI_API_KEY` in `.env`. The worker embeds only redacted report text using `OPENAI_EMBEDDING_MODEL` (default `text-embedding-3-small`). PostgreSQL stores 1,536-dimensional vectors in pgvector and uses an HNSW cosine index; SQLite stores JSON vectors and compares a bounded recent set locally. Campaign links record cosine similarity above the configured threshold (`EMBEDDING_SIMILARITY_THRESHOLD`, default `0.82`); this is a candidate-link heuristic, not a probability or verdict. Provider/model, normalization version, and embedding status are returned with each report. Only reports processed after embeddings are enabled receive vectors in this implementation; older reports must be resubmitted to participate in semantic matching.
+{
+  "report_type": "message",
+  "source": "sms",
+  "content": "Your bank KYC has expired. Update immediately."
+}
+~~~
 
-AI classification is disabled by default. To enable it, set `AI_PROVIDER=openai`, `OPENAI_API_KEY`, and `OPENAI_MODEL`. Only redacted report text is sent for classification, and Responses API storage is disabled for the request. The schema-validated result stores category, tactics, explanation, exact-quote evidence, provider/model, prompt version, and processing status. Invalid or unavailable AI output is recorded without failing report analysis. AI output is supporting context only and does not alter the deterministic assessment.
+The endpoint returns 202 Accepted with a report in processing state. Poll GET /api/v1/reports/{report_id} to retrieve the completed investigation.
 
-Campaign links are provisional. Their score is a heuristic for ordering evidence, not a fraud probability. Message similarity uses token Jaccard similarity over sanitized text with a 0.68 threshold and a minimum shared-token count. Links record the similarity score, shared indicator types, and algorithm version; report/campaign views omit reporter identity and retain only sanitized content.
+## Optional integrations
 
-Community corroboration is stored once per authenticated account per campaign and is displayed as an unverified account count; it does not change the campaign score or assessment. Registration always creates a regular user. To grant moderation or admin access in a development database, an operator must update the account role directly, for example:
+### URLhaus threat intelligence
 
-```sql
-UPDATE users SET role = 'moderator' WHERE email = 'reviewer@example.com';
-```
+The default provider is a local mock provider, useful for development. To query URLhaus, set:
 
-Moderator campaign decisions, feedback reviews, and assessment corrections are recorded in `moderation_actions` with the actor, prior/new state, timestamp, and optional note.
+~~~dotenv
+THREAT_INTEL_PROVIDER=urlhaus
+URLHAUS_AUTH_KEY=your_urlhaus_auth_key
+~~~
+
+Provider results include their source and check time. A not_listed response means the domain was not found in that provider's lookup; it does **not** mean the domain is safe. URLhaus focuses on malware-distribution URLs and is not a universal fraud reputation service.
+
+### AI classification
+
+~~~dotenv
+AI_PROVIDER=openai
+OPENAI_API_KEY=your_openai_api_key
+OPENAI_MODEL=gpt-4o-mini
+~~~
+
+### Semantic embeddings
+
+~~~dotenv
+EMBEDDING_PROVIDER=openai
+OPENAI_API_KEY=your_openai_api_key
+OPENAI_EMBEDDING_MODEL=text-embedding-3-small
+EMBEDDING_SIMILARITY_THRESHOLD=0.82
+~~~
+
+AI and embedding integrations are optional and incur external API usage when enabled. Only sanitized message text is sent to these integrations.
+
+## Configuration reference
+
+The complete set of settings and local defaults is documented in [.env.example](.env.example). Important settings include:
+
+| Variable | Purpose |
+|---|---|
+| DATABASE_URL | PostgreSQL or local SQLite connection |
+| JWT_SECRET | Signing key for bearer tokens |
+| INDICATOR_HMAC_KEY | Separate key for keyed indicator digests |
+| CELERY_BROKER_URL | Redis broker URL |
+| ELASTICSEARCH_URL | Elasticsearch endpoint |
+| THREAT_INTEL_PROVIDER | mock or urlhaus |
+| AI_PROVIDER | disabled or openai |
+| EMBEDDING_PROVIDER | disabled or openai |
+
+Never commit real credentials. Use different, cryptographically random values for the JWT and HMAC keys.
+
+## Current scope and limitations
+
+TrustCircle is a portfolio implementation and should not be treated as a production fraud authority.
+
+- Assessments are suspicious or insufficient_evidence; the application does not declare a communication definitively fraudulent or safe.
+- Campaigns are provisional relationship candidates. Similarity scores are heuristics, not fraud probabilities. Moderator review determines whether reports are related.
+- Community corroboration is unverified context and does not raise the campaign score or change a report assessment.
+- The current threat-intelligence integration performs domain lookups; it does not browse or actively crawl submitted URLs.
+- PII redaction uses pattern-based rules and cannot guarantee removal of every sensitive value.
+- Screenshot OCR, browser extensions, mobile apps, broad multilingual analysis, and additional reputation providers are not part of this implementation.
+- Automated regression tests and CI are not yet included in this repository. The backend and frontend builds have been manually tested by the project author.
+
+## Roadmap
+
+- Add automated unit, API, worker, and PostgreSQL integration tests.
+- Add a labelled synthetic dataset and evaluate detection precision, recall, and false-positive rate.
+- Expand campaign correlation evaluation and improve handling of false links.
+- Add screenshot intake and OCR with explicit consent and safe file handling.
+- Add multilingual message analysis and additional threat-intelligence adapters.
+- Add end-to-end tracing and operational dashboards for queue age, retries, and investigation latency.
+
+## Project structure
+
+~~~text
+trustcircle/
+├── app/
+│   ├── api/                 # FastAPI routes and dependencies
+│   ├── core/                # Settings and application configuration
+│   ├── ai_classifier.py     # Optional structured AI classification
+│   ├── correlation.py       # Indicator, token, and embedding correlation
+│   ├── embeddings.py        # Optional semantic embeddings
+│   ├── investigation.py     # Redaction, extraction, deterministic rules
+│   ├── models.py            # SQLAlchemy data model
+│   ├── search_index.py      # Elasticsearch indexing and search
+│   ├── tasks.py             # Celery tasks and outbox dispatcher
+│   └── threat_intel.py      # Mock and URLhaus providers
+├── migrations/              # Alembic migrations
+├── web/                     # Next.js App Router frontend
+├── .env.example
+├── alembic.ini
+├── docker-compose.yml
+└── pyproject.toml
+~~~
+
+## Responsible use
+
+TrustCircle is an investigation aid, not a substitute for an organization's official security team or government reporting channels. Do not use an unverified community report to accuse or identify an individual or business. For real incidents, verify through independently obtained official contact details and use the relevant reporting authority.
+
+---
+
+<p align="center">
+  Built as a backend engineering project exploring privacy-aware data pipelines, asynchronous processing, and explainable campaign correlation.
+</p>
